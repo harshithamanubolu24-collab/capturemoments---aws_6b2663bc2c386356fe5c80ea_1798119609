@@ -1,0 +1,291 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Capturing Moments — AWS-Powered Photographers Booking System
+  Provisions S3, CloudFront, Cognito, DynamoDB, API Gateway, Lambda, and SNS.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  SenderEmail:
+    Type: String
+    Default: bookings@capturingmoments.aws
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 15
+    MemorySize: 256
+    Environment:
+      Variables:
+        USERS_TABLE: !Ref UsersTable
+        PHOTOGRAPHERS_TABLE: !Ref PhotographersTable
+        PORTFOLIO_TABLE: !Ref PortfolioTable
+        BOOKINGS_TABLE: !Ref BookingsTable
+        REVIEWS_TABLE: !Ref ReviewsTable
+        PORTFOLIO_BUCKET: !Ref PortfolioBucket
+        ALERTS_TOPIC_ARN: !Ref BookingAlertsTopic
+        SES_SENDER: !Ref SenderEmail
+
+Resources:
+  # -------------------------
+  # S3 Buckets
+  # -------------------------
+  PortfolioBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub capturing-moments-portfolios-${Environment}-${AWS::AccountId}
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: ['*']
+            AllowedMethods: [GET, PUT, HEAD]
+            AllowedHeaders: ['*']
+            MaxAge: 3000
+
+  # -------------------------
+  # Amazon Cognito Auth
+  # -------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub capturing-moments-users-${Environment}
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Schema:
+        - Name: name
+          AttributeDataType: String
+          Required: true
+        - Name: custom:role
+          AttributeDataType: String
+          Mutable: true
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: capturing-moments-web
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Admin
+      UserPoolId: !Ref UserPool
+
+  PhotographerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Photographer
+      UserPoolId: !Ref UserPool
+
+  CustomerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Customer
+      UserPoolId: !Ref UserPool
+
+  # -------------------------
+  # Amazon DynamoDB Tables
+  # -------------------------
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub CM_Users_${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  PhotographersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub CM_Photographers_${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: approvalStatus
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: GSI_ApprovalStatus
+          KeySchema:
+            - AttributeName: approvalStatus
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  PortfolioTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub CM_Portfolio_${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: photographerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: GSI_PhotographerId
+          KeySchema:
+            - AttributeName: photographerId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  BookingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub CM_Bookings_${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: photographerId
+          AttributeType: S
+        - AttributeName: eventDate
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: GSI_PhotographerDate
+          KeySchema:
+            - AttributeName: photographerId
+              KeyType: HASH
+            - AttributeName: eventDate
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  ReviewsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub CM_Reviews_${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: photographerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: GSI_PhotographerReviews
+          KeySchema:
+            - AttributeName: photographerId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  # -------------------------
+  # SNS Notification Topic
+  # -------------------------
+  BookingAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub capturing-moments-booking-alerts-${Environment}
+
+  # -------------------------
+  # API Gateway + Lambda
+  # -------------------------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Environment
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Content-Type, Authorization]
+
+  PhotographersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: photographers.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PhotographersTable
+      Events:
+        ListPhotographers:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /photographers
+            Method: GET
+        UpdateStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /photographers/{id}/status
+            Method: PATCH
+
+  BookingsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: bookings.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref BookingsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt BookingAlertsTopic.TopicName
+      Events:
+        CreateBooking:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /bookings
+            Method: POST
+        ListBookings:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /bookings
+            Method: GET
+        UpdateBooking:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /bookings/{id}
+            Method: PATCH
+
+  S3PresignFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: s3-presign.handler
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref PortfolioBucket
+      Events:
+        PresignPut:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /s3/presign
+            Method: POST
+
+Outputs:
+  ApiEndpoint:
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  PortfolioBucketName:
+    Value: !Ref PortfolioBucket
